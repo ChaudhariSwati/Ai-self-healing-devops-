@@ -1,6 +1,7 @@
 """The self-healing control loop:  Monitor -> Detect -> Decide -> Heal -> Verify -> Learn."""
 import threading
 from collections import deque
+from datetime import datetime, timezone
 from . import audit, config as C
 from .anomaly import AnomalyDetector
 from .classifier import FailureClassifier, features
@@ -11,6 +12,18 @@ from .remediation import plan
 from .verifier import check
 from .explain import explain
 from .events import EventRouter
+
+
+def utc_timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def mttr_seconds(detected_at_utc, recovered_at_utc):
+    if not detected_at_utc or not recovered_at_utc:
+        return None
+    detected = datetime.fromisoformat(detected_at_utc.replace("Z", "+00:00"))
+    recovered = datetime.fromisoformat(recovered_at_utc.replace("Z", "+00:00"))
+    return round(max(0.0, (recovered - detected).total_seconds()), 3)
 
 
 class Engine:
@@ -129,6 +142,7 @@ class Engine:
                    correlation=root["correlation"], failure_type=label, confidence=conf, symptoms=sym,
                    kb_matches=matches, action=action, action_why=why, attempts=0,
                    t_detect=self.tick, mttd=None, t_fault=self.collector.fault_started(svc) if hasattr(self.collector, "fault_started") else None,
+                   detected_at_utc=utc_timestamp(), action_started_at_utc=None, recovered_at_utc=None,
                    timeline=[], anomalous=sorted(anomalous), logs=ev_logs, events=ev_events, metrics_at_detection={k: round(v, 1) for k, v in avg.items()})
         if inc["t_fault"] is not None:
             inc["mttd"] = (self.tick - inc["t_fault"]) * C.TICK_SECONDS
@@ -172,6 +186,9 @@ class Engine:
 
     def _execute(self):
         inc = self.incident
+        if not inc.get("action_started_at_utc"):
+            inc["action_started_at_utc"] = utc_timestamp()
+            self._persist()
         inc["attempts"] += 1
         ok, msg = self.executor.execute(inc["action"], inc["root"])
         self.policy.record_action(self.tick, inc["root"], inc["action"])
@@ -206,8 +223,11 @@ class Engine:
         inc = self.incident
         inc["status"] = "resolved"
         inc["t_resolved"] = self.tick
-        start = inc["t_fault"] if inc["t_fault"] is not None else inc["t_detect"]
-        inc["mttr"] = (self.tick - start) * C.TICK_SECONDS
+        if not inc.get("detected_at_utc"):
+            inc["detected_at_utc"] = utc_timestamp()
+        if not inc.get("recovered_at_utc"):
+            inc["recovered_at_utc"] = utc_timestamp()
+        inc["mttr"] = mttr_seconds(inc["detected_at_utc"], inc["recovered_at_utc"])
         self._note(f"Recovery verified (health check passed) - incident resolved, MTTR {inc['mttr']:.0f}s")
         if hasattr(self.executor, "reconcile"):
             self._note(self.executor.reconcile(inc["root"]))
@@ -217,7 +237,8 @@ class Engine:
                          root_cause=f"auto-diagnosed {inc['failure_type']}", action=inc["action"], outcome="resolved"))
         self._note("Incident stored in knowledge base (continuous learning)")
         self._pub("learning.kb", id=inc["id"], kb_size=len(self.kb.items))
-        audit.log("resolved", id=inc["id"], mttr=inc["mttr"])
+        audit.log("resolved", id=inc["id"], mttr=inc["mttr"], detected_at_utc=inc["detected_at_utc"],
+                  recovered_at_utc=inc["recovered_at_utc"])
         self._close()
 
     def _learn(self, inc, ok):
@@ -270,9 +291,14 @@ class Engine:
             if self.incident and self.incident["status"] == "escalated":
                 inc = self.incident
                 inc["status"] = "closed_by_human"
-                inc["mttr"] = None
+                if not inc.get("detected_at_utc"):
+                    inc["detected_at_utc"] = utc_timestamp()
+                if not inc.get("recovered_at_utc"):
+                    inc["recovered_at_utc"] = utc_timestamp()
+                inc["mttr"] = mttr_seconds(inc["detected_at_utc"], inc["recovered_at_utc"])
                 self._note("Closed by DevOps engineer after manual fix")
-                audit.log("closed_by_human", id=inc["id"])
+                audit.log("closed_by_human", id=inc["id"], mttr=inc["mttr"],
+                          detected_at_utc=inc["detected_at_utc"], recovered_at_utc=inc["recovered_at_utc"])
                 self._close()
                 return True
             return False
@@ -317,12 +343,14 @@ class Engine:
             if self.store:   # history survives restarts
                 rep = self.store.report(C.MANUAL_MTTR_SECONDS)
                 cur = self.incident["id"] if self.incident else None
-                closed = [{k: r.get(k) for k in ("id", "root", "failure_type", "action", "status", "mttr", "attempts")}
+                closed = [{k: r.get(k) for k in ("id", "root", "failure_type", "action", "status", "mttr", "attempts",
+                                                  "detected_at_utc", "action_started_at_utc", "recovered_at_utc")}
                           for r in self.store.list_incidents(limit=9) if r["id"] != cur][:8]
                 total, resolved_n, avg = rep["total"] - (1 if self.incident else 0), rep["resolved"], rep["avg_mttr"]
             else:
                 res = [i for i in self.closed if i["status"] == "resolved" and i.get("mttr") is not None]
-                closed = [{k: i.get(k) for k in ("id", "root", "failure_type", "action", "status", "mttr", "attempts")}
+                closed = [{k: i.get(k) for k in ("id", "root", "failure_type", "action", "status", "mttr", "attempts",
+                                                  "detected_at_utc", "action_started_at_utc", "recovered_at_utc")}
                           for i in self.closed[-8:]][::-1]
                 total, resolved_n = len(self.closed), len(res)
                 avg = round(sum(i["mttr"] for i in res) / len(res), 1) if res else None

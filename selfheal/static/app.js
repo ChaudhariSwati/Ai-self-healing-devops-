@@ -119,6 +119,9 @@ function incHTML(i, live) {
   <tr><td class="k">Action</td><td><b>${esc(i.action)}</b> \u2014 ${esc(i.action_why || '')}</td></tr>
   <tr><td class="k">Policy</td><td>${chip(pol.risk || 'low', pol.decision)} ${esc((pol.reasons || []).join(' \u00B7 '))}</td></tr>
   <tr><td class="k">Attempts</td><td>${i.attempts}</td></tr><tr><td class="k">MTTD / MTTR</td><td>${sec(i.mttd)} / ${sec(i.mttr)}</td></tr>
+  <tr><td class="k">Detected UTC</td><td>${esc(i.detected_at_utc || '-')}</td></tr>
+  <tr><td class="k">Action started UTC</td><td>${esc(i.action_started_at_utc || '-')}</td></tr>
+  <tr><td class="k">Recovered UTC</td><td>${esc(i.recovered_at_utc || '-')}</td></tr>
   <tr><td class="k">Detected at tick</td><td>${i.t_detect}</td></tr><tr><td class="k">Metrics at detection</td><td>${mad}</td></tr></tbody></table>
   <h3 style="margin-top:14px">Explanation (${esc(i.explainer || '')})</h3><p>${esc(i.explanation || '')}</p>
   <h3>Evidence \u2014 logs</h3>${li(i.logs)}<h3>Evidence \u2014 Kubernetes events</h3>${li(i.events)}
@@ -154,7 +157,7 @@ function banner(i) {
   const st = i.status, cls = st === 'pending_approval' ? 'wait' : 'bad';
   const btn = st === 'pending_approval' ? `<button class="g" onclick="approve()">Approve ${esc(i.action)}</button> <button class="r" onclick="reject()">Reject</button>`
     : st === 'escalated' ? `<button class="p" onclick="ack()">Engineer fixed it \u2014 close ticket</button>` : '';
-  return `<div class="banner ${cls}"><div class="row" style="margin:0"><b>${esc(i.id)}</b>${chip(st)}<span>Root cause <b>${esc(i.root)}</b> \u2192 ${esc(nice(i.failure_type))} (${Math.round(i.confidence * 100)}%) \u2192 action <b>${esc(i.action)}</b></span><span class="sp"></span>${btn}<button class="s" onclick="openIncident('${esc(i.id)}')">Full investigation</button></div></div>`;
+  return `<div class="banner ${cls}"><div class="row" style="margin:0"><b>${esc(i.id)}</b>${chip(st)}<span>Root cause <b>${esc(i.root)}</b> \u2192 ${esc(nice(i.failure_type))} (${Math.round(i.confidence * 100)}%) \u2192 action <b>${esc(i.action)}</b></span><span class="k">Detected UTC ${esc(i.detected_at_utc || '-')}</span><span class="sp"></span>${btn}<button class="s" onclick="openIncident('${esc(i.id)}')">Full investigation</button></div></div>`;
 }
 R.overview = () => {
   if (!R._rt || Date.now() - R._rt > 4000) { R._rt = Date.now(); api('/api/report').then(r => { R._rep = r; kpis(); }); }
@@ -169,7 +172,7 @@ R.overview = () => {
   names.forEach(n => { const sr = S.services[n].series; lineChart($('g_' + n), [{name: n, color: sr.length && sr[sr.length - 1].anomalous ? css('--bad') : css('--acc'), data: sr.map(h => h.latency), flags: sr.map(h => h.anomalous)}], {mini: true, log: true, h: 44}); });
   if (i) $('ov_tl').innerHTML = `<div class="pipe">${['Detect', 'Diagnose', 'Decide', 'Heal', 'Verify', 'Learn'].map((p, k) => `<span class="${k <= ({diagnosed: 2, pending_approval: 2, verifying: 4, escalated: 4}[i.status] ?? 5) ? 'on' : ''}">${p}</span>`).join('')}</div><ul class="tl">${i.timeline.slice().reverse().map(e => `<li><i>t=${e.tick}</i>${esc(e.msg)}</li>`).join('')}</ul>`;
   else $('ov_tl').innerHTML = '<span class="k">No active incident.</span>';
-  $('ov_recent').innerHTML = S.closed.map(c => `<tr class="click" onclick="openIncident('${esc(c.id)}')"><td>${esc(c.id)}</td><td>${esc(c.root)}</td><td>${esc(nice(c.failure_type))}</td><td>${chip(c.status)}</td><td>${sec(c.mttr)}</td></tr>`).join('') || '<tr><td colspan=5 class="k">none yet</td></tr>';
+  $('ov_recent').innerHTML = S.closed.map(c => `<tr class="click" onclick="openIncident('${esc(c.id)}')"><td>${esc(c.id)}<div class="k">${esc(c.detected_at_utc || '')}</div></td><td>${esc(c.root)}</td><td>${esc(nice(c.failure_type))}</td><td>${chip(c.status)}</td><td>${sec(c.mttr)}</td></tr>`).join('') || '<tr><td colspan=5 class="k">none yet</td></tr>';
 };
 function kpis() {
   const r = R._rep || {}, st = S.stats;
