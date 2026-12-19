@@ -77,3 +77,4 @@
 {"ts": "2026-10-15 18:45:42", "event": "dispatch", "tool": "ArgoCD (GitOps reconciliation)", "artifact": "deploy/k8s/argocd-app.yaml", "command": "argocd app sync demo-app   # make live state match Git", "dry_run": true}
 {"ts": "2026-10-15 18:45:42", "event": "action", "id": "EVT-005", "action": "restart", "service": "database", "detail": "Ansible Automation Controller -> ansible-playbook automation/ansible/restart_workload.yml -e service=database  |  then ArgoCD (GitOps reconciliation)  [effect: kubectl rollout restart deployment/database]", "attempt": 1}
 {"ts": "2026-10-15 18:45:51", "event": "resolved", "id": "EVT-005", "mttr": 12.0}
+{"ts": "2026-12-19 10:49:31", "event": "engine_ready", "services": ["frontend", "api", "auth", "database"], "samples": 60}
