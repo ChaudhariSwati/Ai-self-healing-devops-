@@ -88,7 +88,12 @@ class Engine:
             self.store.add_tick(self.run, self.tick, metrics, scores, anoms, check(metrics, self.detector.baseline)[0])
         if self.incident is None:
             self._detect(scores)
+            self.detector.set_incident_open(self.incident is not None)
+            if self.incident is None:
+                for s in self.services:
+                    self.detector.update(s, metrics[s], healthy=not anoms[s])
         else:
+            self.detector.set_incident_open(True)
             self._advance(metrics)
 
     def _pub(self, topic, **msg):
@@ -129,7 +134,7 @@ class Engine:
             inc["mttd"] = (self.tick - inc["t_fault"]) * C.TICK_SECONDS
         inc["explanation"], inc["explainer"] = explain(inc)
         self.incident = inc
-        self._note(f"Anomaly detected on {', '.join(sorted(anomalous))} (Isolation Forest)")
+        self._note(f"Anomaly detected on {', '.join(sorted(anomalous))} (rolling z-score)")
         self._note(f"Root cause: {svc} (dependency graph); affected: {', '.join(root['affected']) or 'none'}")
         if ev_logs: self._note("Log evidence: " + ev_logs[-1])
         if ev_events: self._note("K8s event: " + ev_events[-1])
@@ -290,8 +295,14 @@ class Engine:
         return out
 
     def models_info(self):
-        return dict(isolation_forest=dict(n_estimators=150, contamination=0.01, z_guard=6, baselines=self.detector.baseline,
-                                          std=self.detector.std, consecutive=C.CONSECUTIVE_ANOMALIES),
+        return dict(rolling_zscore=dict(metrics=["cpu", "mem", "latency"],
+                                        window_size=self.detector.window_size,
+                                        threshold=self.detector.z_threshold,
+                                        warmup_samples=self.detector.warmup_samples,
+                                        std_floor=self.detector.std_floor,
+                                        sample_counts={s: len(rows) for s, rows in self.detector.samples.items()},
+                                        baselines=self.detector.baseline, std=self.detector.std,
+                                        consecutive=C.CONSECUTIVE_ANOMALIES),
                     random_forest=dict(trees=200, classes=list(self.classifier.model.classes_),
                                        importances=self.classifier.importances()),
                     kb_size=len(self.kb.items), router=self.router.backend)

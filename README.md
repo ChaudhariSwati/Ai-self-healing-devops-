@@ -10,7 +10,7 @@ Working prototype of the framework in the project presentation:
 | Target infrastructure (K8s/EKS, nodes, pods, MERN app) | `simulator.py` (4 services on 2 nodes, pods = replicas), `demo-app/` (Express app), `deploy/k8s/deployment.yaml` | Simulated / local; K8s YAML provided, not applied by the demo |
 | A. Observability: Metrics, Logs, Traces, Events | `simulator.py`/`collectors.py` emit all four; app exposes Prometheus `/metrics`; `deploy/prometheus.yml` | Real signals from sim + live app; engine reads the app directly (not via a Prometheus server) |
 | Kafka Event Router | `events.py` - topic-based router; all telemetry and decisions flow through it. Optional real Kafka mirror via `KAFKA_BOOTSTRAP` | In-process by default; Kafka mirror untested against a live broker |
-| B. Anomaly detection (Isolation Forest) | `anomaly.py` (+ z-score guard) | Real |
+| B. Anomaly detection (rolling z-score) | `anomaly.py` (CPU, memory, latency) | Real |
 | B. Contextual RCA (LLM + RAG) | `rca.py` (dependency graph + correlation), `knowledge_base.py` (cosine retrieval), `explain.py` (LLM if API key, else template) | Retrieval real; LLM optional |
 | B. Incident knowledge base | `data/incident_kb.json`, grows on every resolved incident | Real |
 | C. ArgoCD (GitOps reconciliation) | `deploy/k8s/argocd-app.yaml`; `automation.py` adds an ArgoCD sync/reconcile step to every plan | Dry-run dispatch |
@@ -67,7 +67,7 @@ Open http://127.0.0.1:5000 - a multi-page site (16 pages). Everything is stored 
 | | `/architecture` | Live block diagram, dependency graph (root cause highlighted), event-router topics |
 | | `/incidents` | Searchable/filterable history, click any row for the full investigation, CSV/JSON export |
 | | `/chaos` | One-click scenarios (crash, DB outage, memory leak, bad release, traffic spike, double fault, unfixable) or custom failures |
-| | `/ai` | Isolation Forest score chart, Random Forest probabilities + feature importance, **what-if analyzer** (drag sliders), knowledge-base search |
+| | `/ai` | Rolling z-score alerts, Random Forest probabilities + feature importance, **what-if analyzer** (drag sliders), knowledge-base search |
 | Operations | `/policy` | Approval queue, risk rules, learned success rates, guard rails |
 | | `/logs` | Stored logs / K8s events (search, filter) and live traces |
 | | `/audit` | Searchable audit trail of every decision and action |
@@ -113,7 +113,7 @@ The **Architecture** page mirrors your block diagram and lights up as the incide
 - Keep `.env` private and never commit `CHAOS_TOKEN`. The dashboard has other operational write endpoints, so this Compose setup is loopback-only; do not expose it directly to the internet without adding full dashboard authentication and HTTPS.
 - Vercel Functions are not a suitable runtime for the healer: its monitoring loop is long-running and its SQLite history needs persistent storage. Use a Docker-capable host with persistent volumes for deployment; do not enable chaos on a serverless platform.
 - The failure classifier is trained on synthetic symptom profiles; production use needs labelled historical incidents.
-- Anomaly detection = Isolation Forest **plus a z-score guard** (Isolation Forest alone cannot measure how far a value is outside its training range).
+- Anomaly detection uses rolling z-scores for CPU, memory, and latency. It warms up on healthy samples, ignores near-zero variance with a standard-deviation floor, and freezes baseline updates during incidents; three consecutive anomalous samples are required before diagnosis.
 - "Manual MTTR 15 min" on the dashboard is an **assumed** figure for comparison, not a measurement. MTTR in the simulator is counted in monitoring ticks (1 tick = 1 s).
 
 ## 6. Troubleshooting
