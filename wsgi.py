@@ -10,7 +10,6 @@ sys.path.insert(0, BASE_DIR)
 from flask import Flask, jsonify  # noqa: E402
 
 app = Flask(__name__)
-
 _BUILD_ERROR = None
 
 
@@ -44,6 +43,18 @@ try:
 except Exception:
     _BUILD_ERROR = traceback.format_exc()
     print(_BUILD_ERROR, file=sys.stderr)
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return ("", 204)
+
+    @app.errorhandler(Exception)
+    def handle_any_error(e):
+        return jsonify(error="internal server error", detail=str(e)), 500
+
+    @app.errorhandler(404)
+    def not_found(e):
+        return jsonify(error="not found"), 404
 
 
 @app.get("/_health")
