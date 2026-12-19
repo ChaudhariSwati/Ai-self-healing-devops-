@@ -1,6 +1,8 @@
 import os
 import sys
 import traceback
+import shutil
+from pathlib import Path
 
 os.environ.setdefault("SIMULATED_MODE", "true")
 
@@ -14,6 +16,21 @@ _BUILD_ERROR = None
 
 
 def _build_app():
+    # --- Vercel serverless FS is read-only; redirect all data to /tmp ---
+    import selfheal.config as C
+
+    TMP_DATA = Path("/tmp/data")
+    TMP_DATA.mkdir(parents=True, exist_ok=True)
+
+    C.DATA_DIR = TMP_DATA
+    C.KB_PATH = TMP_DATA / "incident_kb.json"
+    C.AUDIT_PATH = TMP_DATA / "audit_log.jsonl"
+
+    # Seed the KB in /tmp if the seed file exists in the repo
+    kb_seed = Path(BASE_DIR) / "data" / "incident_kb_seed.json"
+    if kb_seed.exists() and not C.KB_PATH.exists():
+        shutil.copy(str(kb_seed), str(C.KB_PATH))
+
     from run_dashboard import build, create_app  # noqa: E402
     from selfheal.store import Store  # noqa: E402
 
@@ -22,18 +39,6 @@ def _build_app():
     flask_app = create_app(engine, target, "sim", store)
     flask_app.template_folder = os.path.join(BASE_DIR, "selfheal", "templates")
     flask_app.static_folder = os.path.join(BASE_DIR, "selfheal", "static")
-
-    @flask_app.get("/favicon.ico")
-    def favicon():
-        return ("", 204)
-
-    @flask_app.errorhandler(500)
-    def server_error(e):
-        return jsonify(error="internal server error"), 500
-
-    @flask_app.errorhandler(404)
-    def not_found(e):
-        return jsonify(error="not found"), 404
 
     return flask_app
 
@@ -44,19 +49,8 @@ except Exception:
     _BUILD_ERROR = traceback.format_exc()
     print(_BUILD_ERROR, file=sys.stderr)
 
-    @app.get("/favicon.ico")
-    def favicon():
-        return ("", 204)
 
-    @app.errorhandler(Exception)
-    def handle_any_error(e):
-        return jsonify(error="internal server error", detail=str(e)), 500
-
-    @app.errorhandler(404)
-    def not_found(e):
-        return jsonify(error="not found"), 404
-
-
+# Debug routes always registered on the final app object
 @app.get("/_health")
 def health():
     if _BUILD_ERROR:
@@ -69,3 +63,9 @@ def build_error():
     if _BUILD_ERROR:
         return jsonify(error=_BUILD_ERROR), 500
     return jsonify(error="none"), 200
+
+
+@app.errorhandler(Exception)
+def handle_any_error(e):
+    tb = traceback.format_exc()
+    return jsonify(error="internal server error", detail=str(e), traceback=tb.splitlines()[-5:]), 500
