@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "builds": [
+    { "src": "pyproject.toml", "use": "@vercel/python" }
+  ],
+  "routes": [
+    { "src": "/static/(.*)", "dest": "wsgi:app" },
+    { "src": "/favicon.ico", "dest": "wsgi:app" },
+    { "src": "/(.*)", "dest": "wsgi:app" }
+  ]
+}
