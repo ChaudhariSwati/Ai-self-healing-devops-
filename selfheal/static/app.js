@@ -5,6 +5,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;
 const PAGE = document.body.dataset.page;
 const api = u => fetch(u).then(r => r.json());
 const post = (u, b) => fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b || {})}).then(r => r.json()).catch(() => ({}));
+const postChaos = (u, b) => fetch(u, {method:'POST', headers:{'Content-Type':'application/json', 'X-Chaos-Token': $('cl_token')?.value || ''}, body: JSON.stringify(b || {})}).then(r => r.json()).catch(() => ({ok:false, msg:'Request failed'}));
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim() || '#888';
 const f1 = v => v == null ? '-' : (+v).toFixed(1);
 const sec = v => v == null ? '-' : (+v).toFixed(0) + ' s';
@@ -249,10 +250,10 @@ R.chaos = () => {
   if (!I.chaos) { I.chaos = 1;
     $('cl_service').innerHTML = names.map(n => `<option>${esc(n)}</option>`).join('');
     $('cl_fault').innerHTML = Object.entries(FAULTS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
-    $('cl_go').onclick = async () => { const r = await post('/api/inject', {service: $('cl_service').value, fault: $('cl_fault').value, stubborn: $('cl_stub').checked}); $('cl_msg').textContent = r.msg || ''; };
-    $('cl_reset').onclick = async () => { await post('/api/clear'); $('cl_msg').textContent = 'All injected failures cleared.'; };
+    $('cl_go').onclick = async () => { const r = await postChaos('/api/inject', {service: $('cl_service').value, fault: $('cl_fault').value, stubborn: $('cl_stub').checked}); $('cl_msg').textContent = r.msg || ''; };
+    $('cl_reset').onclick = async () => { const r = await postChaos('/api/clear'); $('cl_msg').textContent = r.msg || (r.ok ? 'All injected failures cleared.' : 'Request failed'); };
     api('/api/scenarios').then(sc => { $('cl_scen').innerHTML = sc.map(s => `<div class="scen" data-id="${esc(s.id)}"><b>${esc(s.title)}</b><span class="k">${esc(s.desc)}</span></div>`).join('');
-      $('cl_scen').onclick = async e => { const d = e.target.closest('.scen'); if (!d) return; const r = await post('/api/scenario', {id: d.dataset.id}); toast(esc(r.msg || 'failed')); }; }); }
+      $('cl_scen').onclick = async e => { const d = e.target.closest('.scen'); if (!d) return; const r = await postChaos('/api/scenario', {id: d.dataset.id}); toast(esc(r.msg || 'failed')); }; }); }
   const t = Object.entries(S.truth || {}); $('cl_truth').innerHTML = t.length ? t.map(([k, v]) => `<b style="color:var(--bad)">${esc(k)}: ${esc(nice(v))}</b>`).join(', ') : 'none';
 };
 

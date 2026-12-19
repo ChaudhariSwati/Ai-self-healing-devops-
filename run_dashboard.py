@@ -3,7 +3,7 @@
    python run_dashboard.py --mode live  -> real Node.js app, real crashes/restarts (needs Node 18+)
 Open http://127.0.0.1:5000      History is stored in data/history.db and survives restarts.
 """
-import argparse, atexit, csv, io, json, threading, time
+import argparse, atexit, csv, io, json, logging, os, threading, time
 from flask import Flask, jsonify, render_template, request, Response
 from selfheal import config as C, audit
 from selfheal.automation import AutomationRouter
@@ -11,9 +11,16 @@ from selfheal.engine import Engine
 from selfheal.remediation import RULES
 from selfheal.store import Store
 from selfheal.simulator import FAULTS
+from selfheal.security import chaos_token_is_valid, validate_chaos_environment
+
+LOGGER = logging.getLogger(__name__)
+_worker_lock = threading.Lock()
+_worker_stop = threading.Event()
+_worker_thread = None
+_worker_engine = None
 
 
-def build(mode="sim", auto_approve=False, store=None, warmup=None):
+def build(mode="sim", auto_approve=False, store=None, warmup=None, target_url=None):
     """Create (engine, target). Used by main() and by the tests."""
     if mode == "sim":
         from selfheal.simulator import Simulator, SimExecutor
@@ -21,11 +28,55 @@ def build(mode="sim", auto_approve=False, store=None, warmup=None):
         services, deps, ex = C.SERVICES, C.DEPENDENCIES, AutomationRouter(SimExecutor(target))
     else:
         from selfheal.collectors import LiveTarget, LiveExecutor
-        target = LiveTarget(); target.start(); atexit.register(target.stop)
+        target = LiveTarget(url=target_url); target.start(); atexit.register(target.stop)
         services, deps, ex = ["app"], {"app": []}, AutomationRouter(LiveExecutor(target))
     eng = Engine(target, ex, services, deps, auto_approve=auto_approve, store=store)
     eng.warmup(warmup or (C.WARMUP_TICKS if mode == "sim" else 30))
     return eng, target
+
+
+def start_monitoring_worker(engine, mode="sim"):
+    """Start the process-wide monitor thread once; reject a second engine."""
+    global _worker_thread, _worker_engine
+    with _worker_lock:
+        if _worker_thread is not None and _worker_thread.is_alive():
+            if _worker_engine is engine and not _worker_stop.is_set():
+                return _worker_thread
+            raise RuntimeError("A monitoring worker is already running in this process")
+
+        _worker_stop.clear()
+
+        def loop():
+            while not _worker_stop.is_set():
+                if not engine.paused:
+                    try:
+                        engine.step()
+                    except Exception:
+                        LOGGER.exception("Monitoring engine step failed")
+                interval = engine.tick_seconds if mode == "sim" else max(0.1, engine.tick_seconds - 0.8)
+                if _worker_stop.wait(max(0.01, interval)):
+                    break
+
+        _worker_engine = engine
+        _worker_thread = threading.Thread(target=loop, name="selfheal-monitor", daemon=True)
+        _worker_thread.start()
+        return _worker_thread
+
+
+def stop_monitoring_worker(timeout=2):
+    global _worker_thread, _worker_engine
+    with _worker_lock:
+        thread = _worker_thread
+        if thread is None:
+            return
+        _worker_stop.set()
+    if thread is not threading.current_thread():
+        thread.join(timeout)
+    if not thread.is_alive():
+        with _worker_lock:
+            if _worker_thread is thread:
+                _worker_thread = None
+                _worker_engine = None
 
 
 SCENARIOS = {  # id: (title, description, [(delay_s, service, fault, stubborn)])
@@ -49,9 +100,23 @@ NAV = [("Project", [("home", "Home", "/"), ("project", "Project", "/project"), (
 TITLES = {slug: label for _, items in NAV for slug, label, _ in items}
 
 
-def create_app(engine, target, mode, store):
+def create_app(engine, target, mode, store, chaos_enabled=None, chaos_token=None):
     app = Flask(__name__, template_folder="selfheal/templates", static_folder="selfheal/static")
+    chaos_enabled = str(
+        os.environ.get("ENABLE_CHAOS", "false") if chaos_enabled is None else chaos_enabled
+    ).strip().lower() == "true"
+    chaos_token = os.environ.get("CHAOS_TOKEN", "") if chaos_token is None else chaos_token
+    if chaos_enabled:
+        validate_chaos_environment({"ENABLE_CHAOS": "true", "CHAOS_TOKEN": chaos_token})
     q = lambda k, d="": request.args.get(k, d)
+
+    def require_chaos_auth():
+        if not chaos_enabled:
+            return jsonify(ok=False, msg="Chaos controls are disabled"), 404
+        provided = request.headers.get("X-Chaos-Token", "")
+        if not chaos_token_is_valid(chaos_enabled, chaos_token, provided):
+            return jsonify(ok=False, msg="A valid X-Chaos-Token header is required"), 401
+        return None
 
     @app.get("/", defaults={"slug": "home"})
     @app.get("/<slug>")
@@ -125,6 +190,9 @@ def create_app(engine, target, mode, store):
 
     @app.post("/api/scenario")
     def scenario():
+        denied = require_chaos_auth()
+        if denied:
+            return denied
         sid = request.get_json().get("id")
         if sid not in SCENARIOS or (mode == "live" and sid not in LIVE_OK):
             return jsonify(ok=False, msg="unknown scenario"), 400
@@ -136,6 +204,9 @@ def create_app(engine, target, mode, store):
 
     @app.post("/api/inject")
     def inject():
+        denied = require_chaos_auth()
+        if denied:
+            return denied
         d = request.get_json()
         try: return jsonify(ok=True, msg=target.inject(d["service"], d["fault"], d.get("stubborn", False)))
         except Exception as e: return jsonify(ok=False, msg=str(e)), 400
@@ -156,12 +227,21 @@ def create_app(engine, target, mode, store):
 
     @app.post("/api/ack")
     def ack():
+        if mode == "live":
+            denied = require_chaos_auth()
+            if denied:
+                return denied
         if engine.incident and engine.incident["status"] == "escalated":
             target.clear_all()
         return jsonify(ok=engine.acknowledge_escalation())
 
     @app.post("/api/clear")
-    def clear(): target.clear_all(); return jsonify(ok=True)
+    def clear():
+        denied = require_chaos_auth()
+        if denied:
+            return denied
+        target.clear_all()
+        return jsonify(ok=True)
 
     @app.post("/api/history/clear")
     def clear_history(): store.clear(); return jsonify(ok=True)
@@ -173,23 +253,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["sim", "live"], default="sim")
     ap.add_argument("--port", type=int, default=5000)
+    ap.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    ap.add_argument("--target-url", default=os.environ.get("TARGET_URL"))
     ap.add_argument("--auto-approve", action="store_true", help="auto-approve high-risk actions")
     args = ap.parse_args()
+    validate_chaos_environment()
     store = Store()
     print("Learning healthy baseline...")
-    engine, target = build(args.mode, args.auto_approve, store)
+    engine, target = build(args.mode, args.auto_approve, store, target_url=args.target_url)
     print("Engine ready")
-
-    def loop():
-        while True:
-            if not engine.paused:
-                try: engine.step()
-                except Exception as e: print("engine error:", e)
-            time.sleep(engine.tick_seconds if args.mode == "sim" else max(0.1, engine.tick_seconds - 0.8))
-    threading.Thread(target=loop, daemon=True).start()
+    start_monitoring_worker(engine, args.mode)
+    atexit.register(stop_monitoring_worker)
     app = create_app(engine, target, args.mode, store)
-    print(f"Dashboard: http://127.0.0.1:{args.port}")
-    app.run(host="127.0.0.1", port=args.port, threaded=True)
+    print(f"Dashboard: http://{args.host}:{args.port}")
+    app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
 
 
 if __name__ == "__main__":

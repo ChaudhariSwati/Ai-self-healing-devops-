@@ -1,7 +1,8 @@
 FROM node:20-alpine
 WORKDIR /app
-COPY package.json .
-RUN npm install --omit=dev
+ENV HOST=0.0.0.0
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 COPY . .
 EXPOSE 3000
 USER node

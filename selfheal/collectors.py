@@ -11,36 +11,87 @@ class LiveTarget:
     """Starts the Node demo app, probes it like Prometheus/blackbox would, and can restart/roll back/scale it."""
     name = "live"
 
-    def __init__(self, port=3000):
-        self.port, self.url = port, f"http://127.0.0.1:{port}"
+    def __init__(self, port=3000, url=None):
+        self.port = port
+        self.external = bool(url)
+        self.url = url.rstrip("/") if url else f"http://127.0.0.1:{port}"
+        self.chaos_token = os.environ.get("CHAOS_TOKEN", "")
         self.proc, self.version, self.replicas, self.faults = None, "v2.0-bad-capable", 1, {}
         self.tick = 0
         self._sig = dict(logs=[], traces=[], events=[])
         self._pending_events = [dict(service='app', type='Normal', msg='Started: node server.js')]
 
     def start(self, version=None):
+        if self.external:
+            self._wait_healthy()
+            return
         if shutil.which("node") is None:
             sys.exit("Node.js not found. Install Node 18+ or use --mode sim.")
         if not os.path.isdir(os.path.join(APP_DIR, "node_modules")):
             print("Installing demo-app dependencies (npm install)...")
             subprocess.check_call(["npm", "install", "--silent"], cwd=APP_DIR, shell=(os.name == "nt"))
         self.version = version or self.version
-        env = {**os.environ, "PORT": str(self.port), "APP_VERSION": self.version}
+        env = {
+            **os.environ,
+            "PORT": str(self.port),
+            "APP_VERSION": self.version,
+            "ENABLE_CHAOS": os.environ.get("ENABLE_CHAOS", "false"),
+        }
         self.proc = subprocess.Popen(["node", "server.js"], cwd=APP_DIR, env=env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._wait_healthy()
+
+    def _wait_healthy(self):
         for _ in range(40):
             try:
-                if requests.get(self.url + "/health", timeout=0.5).ok:
+                response = requests.get(self.url + "/health", timeout=0.5)
+                if response.ok:
+                    self.version = response.json().get("version", self.version)
                     return
             except Exception:
-                time.sleep(0.25)
-        sys.exit("Demo app failed to start")
+                pass
+            time.sleep(0.25)
+        raise RuntimeError(f"Demo app did not become healthy at {self.url}")
+
+    def _admin_post(self, path, payload=None):
+        response = requests.post(
+            self.url + path,
+            json=payload or {},
+            headers={"X-Chaos-Token": self.chaos_token},
+            timeout=3,
+        )
+        if not response.ok:
+            raise RuntimeError(f"Demo app rejected {path}: HTTP {response.status_code}")
+        return response
 
     def stop(self):
+        if self.external:
+            return
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try: self.proc.wait(3)
             except Exception: self.proc.kill()
+
+    def restart(self):
+        if self.external:
+            self._admin_post("/admin/restart")
+            time.sleep(0.2)
+            self._wait_healthy()
+        else:
+            self.stop()
+            self.start()
+
+    def rollback(self):
+        if self.external:
+            self.version = self._admin_post("/admin/rollback").json()["version"]
+        else:
+            self.stop()
+            self.start("v1.9-stable")
+
+    def scale(self):
+        self.replicas += 1
+        response = self._admin_post("/admin/scale", {"replicas": self.replicas})
+        self.replicas = response.json()["replicas"]
 
     def collect(self):
         self.tick += 1
@@ -62,6 +113,7 @@ class LiveTarget:
         try:
             j = requests.get(self.url + "/metrics.json", timeout=1).json()
             cpu, mem = j["cpu"], j["mem"]
+            self.version = j.get("version", self.version)
         except Exception:
             pass
         time.sleep(0.3)
@@ -78,8 +130,13 @@ class LiveTarget:
     def inject(self, service, fault, stubborn=False):
         if fault not in CHAOS:
             raise ValueError(f"{fault} not supported in live mode (use cpu_overload, memory_exhaustion, container_crash, bad_deployment)")
-        try: requests.post(self.url + CHAOS[fault], timeout=1)
-        except Exception: pass
+        response = requests.post(
+            self.url + CHAOS[fault],
+            headers={"X-Chaos-Token": self.chaos_token},
+            timeout=3,
+        )
+        if not response.ok:
+            raise RuntimeError(f"Demo app rejected chaos injection: HTTP {response.status_code}")
         self.faults["app"] = fault
         self.fault_tick = self.tick
         return f"Injected {fault} into the live Node app"
@@ -88,7 +145,10 @@ class LiveTarget:
     def ground_truth(self): return dict(self.faults)
     def clear_all(self):
         self.faults.clear(); self.replicas = 1
-        self.stop(); self.start("v2.0-bad-capable")
+        if self.external:
+            self.version = self._admin_post("/admin/reset").json()["version"]
+        else:
+            self.stop(); self.start("v2.0-bad-capable")
 
 
 class LiveExecutor:
@@ -97,15 +157,13 @@ class LiveExecutor:
     def execute(self, action, service, **kw):
         t = self.t
         if action == "restart":
-            t.stop(); t.start(); t.faults.clear()
+            t.restart(); t.faults.clear()
             return True, "restarted Node process (stand-in for: kubectl rollout restart)"
         if action == "rollback":
-            t.stop(); t.start("v1.9-stable"); t.faults.clear()
+            t.rollback(); t.faults.clear()
             return True, "restarted app on last good version v1.9-stable (stand-in for: argocd app rollback)"
         if action == "scale":
-            t.replicas += 1
-            try: requests.post(t.url + "/admin/scale", json={"replicas": t.replicas}, timeout=1)
-            except Exception: pass
+            t.scale()
             t.faults.clear()
             return True, f"scaled to {t.replicas} replicas (emulated by load redistribution in demo app)"
         return False, "unknown action"

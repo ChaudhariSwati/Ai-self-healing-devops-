@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+!.env.example
+venv/
+**/node_modules/
+**/__pycache__/
+**/*.py[cod]
+data/*.db
+data/*.db-*
+data/audit_log.jsonl

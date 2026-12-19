@@ -27,8 +27,9 @@ Working prototype of the framework in the project presentation:
 | Needed for | Install |
 |---|---|
 | Everything (required) | **Python 3.9+** (https://www.python.org/downloads/, tick "Add to PATH" on Windows) |
-| Live mode only (optional) | **Node.js 18+** (https://nodejs.org) |
-| Containers (optional, not needed for demo) | Docker Desktop; kubectl + a cluster (minikube/EKS) |
+| Bounded live demo | **Docker Desktop / Docker Engine with Docker Compose** |
+| Standalone victim-app development (optional) | **Node.js 20+** |
+| Kubernetes manifests (optional) | kubectl + a cluster (minikube/EKS) |
 
 ## 2. Setup (once, needs internet)
 
@@ -73,23 +74,44 @@ Open http://127.0.0.1:5000 - a multi-page site (16 pages). Everything is stored 
 | | `/reports` | MTTR chart, breakdowns, availability, printable (Save as PDF) |
 | | `/settings` | Auto-approve, pause, tick speed, theme, clear history |
 
-**C. Web dashboard - LIVE mode (real Node app, real crash/restart):**
-```bash
-python run_dashboard.py --mode live
+**C. Bounded live demo (Docker Compose):**
+
+Real CPU/memory chaos is disabled by default. To enable it locally, make a private `.env` file and set a strong token:
+
+```powershell
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
-Needs Node.js. The first run does `npm install` automatically. The target app is at http://127.0.0.1:3000 - open it in another tab and watch it die and come back.
-Add `--auto-approve` to skip human approval for high-risk actions.
+
+Set `ENABLE_CHAOS=true` and paste the generated value as `CHAOS_TOKEN` in `.env`, then run:
+
+```bash
+docker compose --env-file .env -f deploy/docker-compose.yml up --build
+```
+
+Open the dashboard at http://127.0.0.1:5000 and the target app at http://127.0.0.1:3000. Enter the same token in the Chaos Lab before injecting faults. The token is sent in an `X-Chaos-Token` header and is not saved by the browser.
+
+The victim and healer have explicit CPU/memory limits, and their ports plus Prometheus are bound to loopback. Chaos startup fails unless Docker and finite cgroup limits are detected. Omit `.env` or keep `ENABLE_CHAOS=false` to leave every chaos/control endpoint disabled.
+
+**Tests (no added test dependencies):**
+
+```powershell
+python -m unittest discover -s tests
+Push-Location demo-app; npm test; Pop-Location
+```
 
 The **Architecture** page mirrors your block diagram and lights up as the incident moves through each layer.
 
-**D. Optional - containers / Kubernetes:** `docker compose -f deploy/docker-compose.yml up --build` (app + Prometheus), or `kubectl apply -f deploy/k8s/deployment.yaml`.
+**D. Optional - Kubernetes:** `kubectl apply -f deploy/k8s/deployment.yaml`. The provided Kubernetes files are examples; apply equivalent CPU/memory limits and secret-backed auth before enabling chaos in a cluster.
 
 ## 4. Optional LLM explanations
 `pip install anthropic`, then set `ANTHROPIC_API_KEY` (and optionally `LLM_MODEL`). Without a key the explanation is template-generated; everything else is unchanged.
 
 ## 5. Honest scope notes (say these if asked)
 - **Ansible / GitHub Actions / ArgoCD:** the playbooks, workflow and Application manifest are included and each action is dispatched (logged and audited) as a dry-run; actually calling them needs Ansible, a GitHub token and an ArgoCD server.
-- **Simulation mode** generates metrics and applies fixes inside a simulator. **Live mode** uses a real process; `restart` and `rollback` are real process restarts, while `scale` is emulated (one local process) - these stand in for `kubectl rollout restart`, `argocd app rollback`, `kubectl scale`. Replacing the executors with real kubectl/Ansible/ArgoCD calls is the production step.
+- **Simulation mode** generates metrics and applies fixes inside a simulator. The bounded Compose setup runs the victim and healer as separate containers; restart uses the victim container's restart policy, rollback changes the demo version, and scale is emulated. These stand in for `kubectl rollout restart`, `argocd app rollback`, and `kubectl scale`.
+- Keep `.env` private and never commit `CHAOS_TOKEN`. The dashboard has other operational write endpoints, so this Compose setup is loopback-only; do not expose it directly to the internet without adding full dashboard authentication and HTTPS.
+- Vercel Functions are not a suitable runtime for the healer: its monitoring loop is long-running and its SQLite history needs persistent storage. Use a Docker-capable host with persistent volumes for deployment; do not enable chaos on a serverless platform.
 - The failure classifier is trained on synthetic symptom profiles; production use needs labelled historical incidents.
 - Anomaly detection = Isolation Forest **plus a z-score guard** (Isolation Forest alone cannot measure how far a value is outside its training range).
 - "Manual MTTR 15 min" on the dashboard is an **assumed** figure for comparison, not a measurement. MTTR in the simulator is counted in monitoring ticks (1 tick = 1 s).
@@ -97,5 +119,5 @@ The **Architecture** page mirrors your block diagram and lights up as the incide
 ## 6. Troubleshooting
 - `ModuleNotFoundError` -> activate the venv and run `pip install -r requirements.txt`.
 - Port 5000 busy (macOS AirPlay) -> `python run_dashboard.py --port 5050`.
-- Live mode: "Node.js not found" -> install Node 18+ or use simulation mode.
+- Docker chaos startup error -> verify `ENABLE_CHAOS=true`, a 32+ character `CHAOS_TOKEN`, and finite CPU/memory container limits.
 - Reset everything: stop the app and delete `data/history.db*`, `data/incident_kb.json`, `data/audit_log.jsonl` (or use Settings -> Clear stored history).
