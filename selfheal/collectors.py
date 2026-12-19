@@ -1,20 +1,26 @@
-"""Metric collectors / executors for the LIVE demo (real Node.js app + real process restarts)."""
+"""Metric collectors for the live demo app."""
+import logging
 import os, subprocess, sys, time, shutil
 import requests
+from . import audit
+from .docker_runtime import RestartGuard
 
 APP_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "demo-app")
 CHAOS = {"cpu_overload": "/chaos/cpu", "memory_exhaustion": "/chaos/memory",
          "container_crash": "/chaos/crash", "bad_deployment": "/chaos/bad-deploy"}
+LOGGER = logging.getLogger(__name__)
 
 
 class LiveTarget:
     """Starts the Node demo app, probes it like Prometheus/blackbox would, and can restart/roll back/scale it."""
     name = "live"
 
-    def __init__(self, port=3000, url=None):
+    def __init__(self, port=3000, url=None, runtime=None, restart_guard=None):
         self.port = port
         self.external = bool(url)
         self.url = url.rstrip("/") if url else f"http://127.0.0.1:{port}"
+        self.docker_runtime = runtime
+        self.restart_guard = restart_guard or RestartGuard()
         self.chaos_token = os.environ.get("CHAOS_TOKEN", "")
         self.proc, self.version, self.replicas, self.faults = None, "v2.0-bad-capable", 1, {}
         self.tick = 0
@@ -63,6 +69,23 @@ class LiveTarget:
         if not response.ok:
             raise RuntimeError(f"Demo app rejected {path}: HTTP {response.status_code}")
         return response
+
+    def _disable_docker_runtime(self, error):
+        if self.docker_runtime is None:
+            return
+        message = (
+            "Docker runtime became unavailable; using HTTP collection/remediation "
+            f"({type(error).__name__}: {error})"
+        )
+        LOGGER.warning(message)
+        audit.log(
+            "docker_http_fallback",
+            service="victim-app",
+            error=type(error).__name__,
+            detail=str(error),
+            message=message,
+        )
+        self.docker_runtime = None
 
     def stop(self):
         if self.external:
@@ -116,6 +139,13 @@ class LiveTarget:
             self.version = j.get("version", self.version)
         except Exception:
             pass
+        if self.docker_runtime is not None:
+            try:
+                container_metrics = self.docker_runtime.stats()
+                cpu = container_metrics["cpu"]
+                mem = container_metrics["mem"]
+            except Exception as error:
+                self._disable_docker_runtime(error)
         time.sleep(0.3)
         if mem > 80: logs.append(dict(service='app', level='WARN', msg=f'rss at {mem:.0f}% of memory cap'))
         if ok == 0: events.append(dict(service='app', type='Warning', msg='Unhealthy: probe failed, no successful responses'))
@@ -125,7 +155,6 @@ class LiveTarget:
                             replicas=self.replicas, version=self.version)}
 
     def signals(self): return self._sig
-
     # --- fault injection for the demo
     def inject(self, service, fault, stubborn=False):
         if fault not in CHAOS:
@@ -149,21 +178,3 @@ class LiveTarget:
             self.version = self._admin_post("/admin/reset").json()["version"]
         else:
             self.stop(); self.start("v2.0-bad-capable")
-
-
-class LiveExecutor:
-    def __init__(self, target): self.t = target
-
-    def execute(self, action, service, **kw):
-        t = self.t
-        if action == "restart":
-            t.restart(); t.faults.clear()
-            return True, "restarted Node process (stand-in for: kubectl rollout restart)"
-        if action == "rollback":
-            t.rollback(); t.faults.clear()
-            return True, "restarted app on last good version v1.9-stable (stand-in for: argocd app rollback)"
-        if action == "scale":
-            t.scale()
-            t.faults.clear()
-            return True, f"scaled to {t.replicas} replicas (emulated by load redistribution in demo app)"
-        return False, "unknown action"

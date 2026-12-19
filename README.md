@@ -51,7 +51,7 @@ Runs 6 scenarios: crash, memory leak, CPU overload, bad deployment, DB failure (
 
 **B. Web application - simulation mode (best for the seminar):**
 ```bash
-python run_dashboard.py
+python run_dashboard.py --mode sim
 ```
 Open http://127.0.0.1:5000 - a multi-page site (16 pages). Everything is stored in `data/history.db`, so incidents, metrics, logs and reports **survive restarts**.
 
@@ -92,6 +92,10 @@ docker compose --env-file .env -f deploy/docker-compose.yml up --build
 Open the dashboard at http://127.0.0.1:5000 and the target app at http://127.0.0.1:3000. Enter the same token in the Chaos Lab before injecting faults. The token is sent in an `X-Chaos-Token` header and is not saved by the browser.
 
 The victim and healer have explicit CPU/memory limits, and their ports plus Prometheus are bound to loopback. Chaos startup fails unless Docker and finite cgroup limits are detected. Omit `.env` or keep `ENABLE_CHAOS=false` to leave every chaos/control endpoint disabled.
+
+**Live collection and remediation (Phase 2):** `python run_dashboard.py` defaults to live mode. The healer uses the Docker SDK to collect CPU/memory stats and restart the allowlisted `victim-app` container, then waits for `/health`. The Compose file mounts the Docker socket into the healer only; this grants host-level control, so keep this setup private and never deploy that socket mount on a public host. If Docker is unavailable, the healer explicitly records `docker_http_fallback` in the audit log and uses the existing HTTP path. Restarts are limited to one per 60 seconds and three per 10 minutes.
+
+For deployments without Docker access, set `SIMULATED_MODE=true`; this guarantees no Docker client is created and all actions use the in-process simulator. Public deployments must not use the socket-mounted Compose setup.
 
 **Tests (no added test dependencies):**
 

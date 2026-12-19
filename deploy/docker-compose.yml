@@ -23,6 +23,10 @@ services:
     environment:
       ENABLE_CHAOS: ${ENABLE_CHAOS:-false}
       CHAOS_TOKEN: ${CHAOS_TOKEN:-}
+      SIMULATED_MODE: ${SIMULATED_MODE:-false}
+      DOCKER_VICTIM_SERVICE: ${DOCKER_VICTIM_SERVICE:-victim-app}
+      DOCKER_COMPOSE_PROJECT: ${DOCKER_COMPOSE_PROJECT:-}
+      VICTIM_CONTAINER_NAME: ${VICTIM_CONTAINER_NAME:-victim-app}
       TARGET_URL: http://victim-app:3000
     depends_on:
       victim-app:
@@ -32,6 +36,8 @@ services:
     mem_limit: 1g
     restart: unless-stopped
     volumes:
+      # The Docker socket grants host-level control; never mount it into public-facing services.
+      - /var/run/docker.sock:/var/run/docker.sock
       - dashboard-data:/app/data
 
   prometheus:

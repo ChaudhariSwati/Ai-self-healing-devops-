@@ -41,8 +41,66 @@ class AutomationRouter:
         for s in steps:
             audit.log("dispatch", tool=s["tool"], artifact=s["artifact"], command=s["command"], dry_run=True)
         self.last_dispatch = steps
-        ok, msg = self.executor.execute(action, service, **kw)
+        try:
+            ok, msg = self.executor.execute(action, service, **kw)
+        except Exception as error:
+            audit.log(
+                "remediation_action",
+                action=action,
+                service=service,
+                outcome="error",
+                backend="docker" if getattr(self.executor, "using_docker", False) else "http_or_simulated",
+                error=type(error).__name__,
+                detail=str(error),
+            )
+            raise
+        audit.log(
+            "remediation_action",
+            action=action,
+            service=service,
+            outcome="succeeded" if ok else "failed",
+            detail=msg,
+            backend="docker" if getattr(self.executor, "using_docker", False) else "http_or_simulated",
+        )
         return ok, f"{steps[0]['tool']} -> {steps[0]['command']}  |  then {steps[-1]['tool']}  [effect: {msg}]"
 
     def reconcile(self, service):
         return "ArgoCD: application 'demo-app' is Synced & Healthy (live state == Git desired state)"
+
+
+class LiveExecutor:
+    """Runs live remediation through Docker when available, otherwise HTTP controls."""
+
+    def __init__(self, target):
+        self.target = target
+        self.using_docker = False
+
+    def execute(self, action, service, **kw):
+        target = self.target
+        if action == "restart":
+            runtime = target.docker_runtime
+            if runtime is not None:
+                self.using_docker = True
+                runtime.restart_and_wait(target.url + "/health")
+                target.faults.clear()
+                return True, "Docker restarted victim container and health verification passed"
+            self.using_docker = False
+            try:
+                target.restart_guard.record_attempt()
+            except RuntimeError as error:
+                audit.log("http_restart_blocked", reason=str(error), service=service)
+                raise
+            target.restart()
+            target.faults.clear()
+            return True, "HTTP fallback restarted victim and health verification passed"
+        if action == "rollback":
+            target.rollback()
+            self.using_docker = False
+            target.faults.clear()
+            return True, "HTTP control applied last-good version rollback"
+        if action == "scale":
+            target.scale()
+            self.using_docker = False
+            target.faults.clear()
+            return True, f"HTTP control emulated scale to {target.replicas} replicas"
+        return False, f"unknown action {action}"

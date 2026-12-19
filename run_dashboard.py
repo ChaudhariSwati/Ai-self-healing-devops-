@@ -1,12 +1,12 @@
 """Interactive web dashboard for the AI self-healing engine.
-   python run_dashboard.py              -> simulation mode (no extra installs)
-   python run_dashboard.py --mode live  -> real Node.js app, real crashes/restarts (needs Node 18+)
+   SIMULATED_MODE=true python run_dashboard.py -> simulation mode
+   python run_dashboard.py                    -> live mode (Docker preferred, HTTP fallback)
 Open http://127.0.0.1:5000      History is stored in data/history.db and survives restarts.
 """
 import argparse, atexit, csv, io, json, logging, os, threading, time
 from flask import Flask, jsonify, render_template, request, Response
 from selfheal import config as C, audit
-from selfheal.automation import AutomationRouter
+from selfheal.automation import AutomationRouter, LiveExecutor
 from selfheal.engine import Engine
 from selfheal.remediation import RULES
 from selfheal.store import Store
@@ -20,19 +20,38 @@ _worker_thread = None
 _worker_engine = None
 
 
-def build(mode="sim", auto_approve=False, store=None, warmup=None, target_url=None):
+def build(mode=None, auto_approve=False, store=None, warmup=None, target_url=None):
     """Create (engine, target). Used by main() and by the tests."""
+    mode = resolve_mode(mode)
     if mode == "sim":
         from selfheal.simulator import Simulator, SimExecutor
         target = Simulator()
         services, deps, ex = C.SERVICES, C.DEPENDENCIES, AutomationRouter(SimExecutor(target))
     else:
-        from selfheal.collectors import LiveTarget, LiveExecutor
-        target = LiveTarget(url=target_url); target.start(); atexit.register(target.stop)
+        from selfheal.collectors import LiveTarget
+        from selfheal.docker_runtime import RestartGuard, create_docker_runtime
+
+        restart_guard = RestartGuard()
+        runtime = create_docker_runtime(
+            service_name=os.environ.get("DOCKER_VICTIM_SERVICE", "victim-app"),
+            project_name=os.environ.get("DOCKER_COMPOSE_PROJECT") or None,
+            allowed_names=(os.environ.get("VICTIM_CONTAINER_NAME", "victim-app"),),
+            restart_guard=restart_guard,
+        )
+        target = LiveTarget(url=target_url, runtime=runtime, restart_guard=restart_guard)
+        target.start()
+        atexit.register(target.stop)
         services, deps, ex = ["app"], {"app": []}, AutomationRouter(LiveExecutor(target))
     eng = Engine(target, ex, services, deps, auto_approve=auto_approve, store=store)
     eng.warmup(warmup or (C.WARMUP_TICKS if mode == "sim" else 30))
     return eng, target
+
+
+def resolve_mode(mode_arg=None, environ=None):
+    environ = os.environ if environ is None else environ
+    if environ.get("SIMULATED_MODE", "false").strip().lower() == "true":
+        return "sim"
+    return mode_arg or "live"
 
 
 def start_monitoring_worker(engine, mode="sim"):
@@ -251,20 +270,21 @@ def create_app(engine, target, mode, store, chaos_enabled=None, chaos_token=None
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["sim", "live"], default="sim")
+    ap.add_argument("--mode", choices=["sim", "live"], default=None)
     ap.add_argument("--port", type=int, default=5000)
     ap.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     ap.add_argument("--target-url", default=os.environ.get("TARGET_URL"))
     ap.add_argument("--auto-approve", action="store_true", help="auto-approve high-risk actions")
     args = ap.parse_args()
+    mode = resolve_mode(args.mode)
     validate_chaos_environment()
     store = Store()
     print("Learning healthy baseline...")
-    engine, target = build(args.mode, args.auto_approve, store, target_url=args.target_url)
+    engine, target = build(mode, args.auto_approve, store, target_url=args.target_url)
     print("Engine ready")
-    start_monitoring_worker(engine, args.mode)
+    start_monitoring_worker(engine, mode)
     atexit.register(stop_monitoring_worker)
-    app = create_app(engine, target, args.mode, store)
+    app = create_app(engine, target, mode, store)
     print(f"Dashboard: http://{args.host}:{args.port}")
     app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
 
